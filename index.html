@@ -32,7 +32,16 @@ header { display: flex; align-items: center; justify-content: space-between; gap
 h1 { font-size: 22px; margin: 0; }
 #connect { padding: 8px 16px; background: var(--shell); border-color: var(--shell); color: #1b242b; font-weight: 700; }
 #connect.on { background: transparent; color: var(--ink); border-color: var(--line); font-weight: 400; }
-#status { margin: 0; color: var(--soft); font-size: 14px; min-height: 40px; overflow-wrap: anywhere; }
+#link {
+  display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px;
+  border: 1px solid var(--line); font-weight: 700;
+}
+#link::before { content: ""; flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--soft); }
+#link.busy::before { border-color: #f0b429; background: #f0b429; }
+#link.on { background: #1f6b45; border-color: #1f6b45; color: #fff; }
+#link.on::before { border-color: #fff; background: #fff; }
+main.off #keys, main.off .tools { opacity: .4; }
+#status { margin: -6px 0 0; color: var(--soft); font-size: 14px; min-height: 40px; overflow-wrap: anywhere; }
 .targets { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .targets button[aria-pressed=true] { background: var(--shell); border-color: var(--shell); color: #1b242b; font-weight: 700; }
 .row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -52,12 +61,13 @@ h1 { font-size: 22px; margin: 0; }
 </style>
 </head>
 <body>
-<main>
+<main class="off">
   <header>
     <h1>적외선 리모컨</h1>
     <button id="connect" type="button">연결</button>
   </header>
-  <p id="status" role="status">연결을 누르고 IR-Remote를 고르세요.</p>
+  <div id="link" role="status">연결 안 됨</div>
+  <p id="status" role="status">다른 블루투스 앱의 연결을 끊은 다음, 연결을 누르고 IR-Remote를 고르세요.</p>
   <div class="targets" role="group" aria-label="조종할 기기">
     <button type="button" data-target="epson">엡손 프로젝터</button>
     <button type="button" data-target="lg">LG TV</button>
@@ -109,6 +119,13 @@ h1 { font-size: 22px; margin: 0; }
   const $ = (sel) => document.querySelector(sel);
   const statusEl = $("#status"), connectBtn = $("#connect"), keysEl = $("#keys");
   const say = (text) => { statusEl.textContent = text; };
+  const linkEl = $("#link");
+  // 연결 상태는 항상 보이는 띠에, 보낸 결과는 그 아래 글에 따로 보여 준다.
+  function link(state) {
+    linkEl.className = state;
+    linkEl.textContent = { on: "연결됨: IR-Remote", busy: "연결하는 중", off: "연결 안 됨" }[state];
+    $("main").classList.toggle("off", state !== "on");
+  }
 
   let target = "epson";
   try { if (localStorage.getItem("target") in LAYOUT) target = localStorage.getItem("target"); } catch {}
@@ -155,7 +172,7 @@ h1 { font-size: 22px; margin: 0; }
 
   // ---------- 블루투스 ----------
   function send(text) {
-    if (!rx) { say("먼저 연결을 누르세요."); return Promise.resolve(false); }
+    if (!rx) { say("아직 연결되지 않았습니다. 위의 연결을 먼저 누르세요."); return Promise.resolve(false); }
     const ch = rx, bytes = new TextEncoder().encode(text + "\n");
     queue = queue.then(async () => {
       if (ch !== rx) return false;
@@ -166,8 +183,14 @@ h1 { font-size: 22px; margin: 0; }
     return queue;
   }
 
+  const CONNECT_MS = 15000;
   async function open() {
-    const server = await device.gatt.connect();
+    link("busy");
+    let timer;
+    const late = new Promise((_, no) => {
+      timer = setTimeout(() => no(new Error("응답이 없습니다")), CONNECT_MS);
+    });
+    const server = await Promise.race([device.gatt.connect(), late]).finally(() => clearTimeout(timer));
     const service = await server.getPrimaryService(NUS);
     const tx = await service.getCharacteristic(NUS_TX);
     const decoder = new TextDecoder();
@@ -183,13 +206,14 @@ h1 { font-size: 22px; margin: 0; }
     rx = await service.getCharacteristic(NUS_RX);
     connectBtn.textContent = "연결 끊기";
     connectBtn.classList.add("on");
-    say("연결됐습니다.");
+    link("on");
     await send(target);  // 화면에서 고른 기기로 기판도 맞춘다
   }
 
   function closed() {
     rx = null;
     stopHold();
+    link("off");
     connectBtn.textContent = "연결";
     connectBtn.classList.remove("on");
   }
@@ -200,7 +224,7 @@ h1 { font-size: 22px; margin: 0; }
     for (let i = 1; i <= 3 && wantConnected; ++i) {
       say(`연결이 끊겨 다시 잇는 중입니다 (${i}/3).`);
       await new Promise((r) => setTimeout(r, 1000 * i));
-      try { await open(); return; } catch { rx = null; }
+      try { await open(); return; } catch { closed(); }
     }
     wantConnected = false;
     say("다시 연결하지 못했습니다. 전원을 확인하고 연결을 누르세요.");
@@ -224,14 +248,14 @@ h1 { font-size: 22px; margin: 0; }
       });
       if (picked !== device) picked.addEventListener("gattserverdisconnected", lost);
       device = picked;
-      say("연결하는 중입니다.");
+      say("");
       wantConnected = true;
       await open();
     } catch (e) {
       wantConnected = false;
       if (device?.gatt.connected) device.gatt.disconnect();
       closed();
-      say(e.name === "NotFoundError" ? "기기를 고르지 않았습니다." : "연결하지 못했습니다: " + e.message);
+      say(e.name === "NotFoundError" ? "기기를 고르지 않았습니다. 목록에 IR-Remote가 없었다면 터미널 앱에서 연결을 끊고 다시 해 보세요." : "연결하지 못했습니다: " + e.message);
     } finally {
       connectBtn.disabled = false;
     }
