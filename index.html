@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b242b">
+<title>적외선 리모컨</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23d9d3c7'/%3E%3Ccircle cx='46' cy='18' r='8' fill='%23e4572e'/%3E%3C/svg%3E">
+<style>
+/* 어두운 방에서 쓰는 리모컨이라 항상 어두운 화면. 색은 출력한 케이스에서 가져옴 */
+:root {
+  color-scheme: dark;
+  --bg: #1b242b; --key: #2f3d48; --key-down: #46596a; --line: #3d4d5a;
+  --ink: #efe9dd; --soft: #a9b5be; --shell: #d9d3c7; --hot: #d9481f;
+}
+* { box-sizing: border-box; min-width: 0; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body { font: 16px/1.4 "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif; }
+main {
+  max-width: 420px; margin: 0 auto; display: grid; gap: 18px;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+}
+button {
+  font: inherit; color: inherit; min-height: 52px; padding: 8px 6px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--key);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; cursor: pointer;
+}
+button:active, button.held { background: var(--key-down); }
+button:focus-visible { outline: 3px solid var(--shell); outline-offset: 2px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { font-size: 22px; margin: 0; }
+#connect { padding: 8px 16px; background: var(--shell); border-color: var(--shell); color: #1b242b; font-weight: 700; }
+#connect.on { background: transparent; color: var(--ink); border-color: var(--line); font-weight: 400; }
+#status { margin: 0; color: var(--soft); font-size: 14px; min-height: 40px; overflow-wrap: anywhere; }
+.targets { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.targets button[aria-pressed=true] { background: var(--shell); border-color: var(--shell); color: #1b242b; font-weight: 700; }
+.row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.power { background: var(--hot); border-color: var(--hot); color: #fff; font-weight: 700; }
+.power:active { background: #a93313; }
+.pad {
+  display: grid; grid-template: repeat(3, 76px) / repeat(3, 76px); gap: 6px;
+  justify-content: center; padding: 14px; border-radius: 28px; background: #222e37;
+}
+.pad button { font-size: 20px; }
+.pad .up { grid-area: 1 / 2; } .pad .left { grid-area: 2 / 1; } .pad .ok { grid-area: 2 / 2; }
+.pad .right { grid-area: 2 / 3; } .pad .down { grid-area: 3 / 2; }
+.pad .ok { background: var(--shell); border-color: var(--shell); color: #1b242b; font-size: 17px; font-weight: 700; }
+.pad .ok:active { background: #b9b2a4; }
+.note { margin: -8px 0 0; color: var(--soft); font-size: 14px; }
+.tools button { font-size: 14px; color: var(--soft); background: transparent; width: 100%; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>적외선 리모컨</h1>
+    <button id="connect" type="button">연결</button>
+  </header>
+  <p id="status" role="status">연결을 누르고 IR-Remote를 고르세요.</p>
+  <div class="targets" role="group" aria-label="조종할 기기">
+    <button type="button" data-target="epson">엡손 프로젝터</button>
+    <button type="button" data-target="lg">LG TV</button>
+  </div>
+  <div id="keys" style="display:grid;gap:18px"></div>
+  <div class="tools"><button type="button" data-send="test">적외선 LED 깜빡여 보기</button></div>
+</main>
+
+<script>
+{
+  // 펌웨어(IRRemote_BLE_ESP32C3_v1)가 쓰는 Nordic UART 서비스
+  const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+  const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";  // 폰 -> 기판
+  const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";  // 기판 -> 폰
+
+  // [펌웨어 버튼 이름, 화면 글자]. HOLD에 있는 버튼은 누르고 있으면 반복된다.
+  const HOLD = new Set(["vol+", "vol-", "ch+", "ch-", "up", "down", "left", "right", "zoom+", "zoom-"]);
+  const LAYOUT = {
+    epson: {
+      holdMs: 480,
+      note: "끌 때는 확인 화면이 뜨면 전원을 한 번 더 누르세요.",
+      top: [["power", "전원"], ["input", "입력 찾기"], ["mute", "화면 가리기"]],
+      nav: [["back", "뒤로"], ["home", "홈"], ["menu", "메뉴"]],
+      rows: [
+        [["vol+", "음량 +"], ["zoom+", "확대"], ["page+", "이전 쪽"]],
+        [["vol-", "음량 −"], ["zoom-", "축소"], ["page-", "다음 쪽"]],
+        [["hdmi1", "HDMI 1"], ["hdmi2", "HDMI 2"], ["computer", "컴퓨터"]],
+        [["freeze", "화면 정지"], ["usb", "USB"], ["lan", "LAN"]],
+      ],
+    },
+    lg: {
+      holdMs: 260,
+      note: "",
+      top: [["power", "전원"], ["input", "입력"], ["mute", "음소거"]],
+      nav: [["back", "뒤로"], ["home", "홈"], ["menu", "설정"]],
+      rows: [
+        [["vol+", "음량 +"], ["exit", "나가기"], ["ch+", "채널 +"]],
+        [["vol-", "음량 −"], ["qmenu", "빠른 메뉴"], ["ch-", "채널 −"]],
+        [["hdmi1", "HDMI 1"], ["hdmi2", "HDMI 2"], ["hdmi3", "HDMI 3"]],
+        [["1", "1"], ["2", "2"], ["3", "3"]],
+        [["4", "4"], ["5", "5"], ["6", "6"]],
+        [["7", "7"], ["8", "8"], ["9", "9"]],
+        [["0", "0"]],
+      ],
+    },
+  };
+  const PAD = [["up", "▲", "위"], ["left", "◀", "왼쪽"], ["ok", "확인", "확인"], ["right", "▶", "오른쪽"], ["down", "▼", "아래"]];
+
+  const $ = (sel) => document.querySelector(sel);
+  const statusEl = $("#status"), connectBtn = $("#connect"), keysEl = $("#keys");
+  const say = (text) => { statusEl.textContent = text; };
+
+  let target = "epson";
+  try { if (localStorage.getItem("target") in LAYOUT) target = localStorage.getItem("target"); } catch {}
+  let device = null, rx = null, wantConnected = false, queue = Promise.resolve();
+
+  // ---------- 화면 ----------
+  function key([name, label, aria], cls = "") {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.send = name;
+    b.className = cls;
+    b.textContent = label;
+    if (aria) b.setAttribute("aria-label", aria);
+    return b;
+  }
+  function group(cls, keys) {
+    const d = document.createElement("div");
+    d.className = cls;
+    d.append(...keys);
+    return d;
+  }
+  function draw() {
+    const t = LAYOUT[target];
+    const parts = [group("row", t.top.map((k) => key(k, k[0] === "power" ? "power" : "")))];
+    if (t.note) {
+      const p = document.createElement("p");
+      p.className = "note";
+      p.textContent = t.note;
+      parts.push(p);
+    }
+    parts.push(group("pad", PAD.map((k) => key(k, k[0]))), group("row", t.nav.map((k) => key(k))));
+    const grid = group("row", []);
+    for (const row of t.rows) {
+      const keys = row.map((k) => key(k));
+      if (keys.length === 1) keys[0].style.gridColumn = "2";
+      grid.append(...keys);
+    }
+    parts.push(grid);
+    keysEl.replaceChildren(...parts);
+    for (const b of document.querySelectorAll("[data-target]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.target === target));
+    }
+  }
+
+  // ---------- 블루투스 ----------
+  function send(text) {
+    if (!rx) { say("먼저 연결을 누르세요."); return Promise.resolve(false); }
+    const ch = rx, bytes = new TextEncoder().encode(text + "\n");
+    queue = queue.then(async () => {
+      if (ch !== rx) return false;
+      if (ch.properties.write) await ch.writeValueWithResponse(bytes);
+      else await ch.writeValueWithoutResponse(bytes);
+      return true;
+    }).catch((e) => { say("보내지 못했습니다: " + e.message); return false; });
+    return queue;
+  }
+
+  async function open() {
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(NUS);
+    const tx = await service.getCharacteristic(NUS_TX);
+    const decoder = new TextDecoder();
+    let text = "";
+    tx.addEventListener("characteristicvaluechanged", (e) => {
+      text += decoder.decode(e.target.value, { stream: true });
+      const lines = text.split(/\r?\n/);
+      text = lines.pop();
+      const last = lines.filter(Boolean).pop();
+      if (last) say(last);
+    });
+    await tx.startNotifications();
+    rx = await service.getCharacteristic(NUS_RX);
+    connectBtn.textContent = "연결 끊기";
+    connectBtn.classList.add("on");
+    say("연결됐습니다.");
+    await send(target);  // 화면에서 고른 기기로 기판도 맞춘다
+  }
+
+  function closed() {
+    rx = null;
+    stopHold();
+    connectBtn.textContent = "연결";
+    connectBtn.classList.remove("on");
+  }
+
+  async function lost() {
+    closed();
+    if (!wantConnected) { say("연결을 끊었습니다."); return; }
+    for (let i = 1; i <= 3 && wantConnected; ++i) {
+      say(`연결이 끊겨 다시 잇는 중입니다 (${i}/3).`);
+      await new Promise((r) => setTimeout(r, 1000 * i));
+      try { await open(); return; } catch { rx = null; }
+    }
+    wantConnected = false;
+    say("다시 연결하지 못했습니다. 전원을 확인하고 연결을 누르세요.");
+  }
+
+  connectBtn.addEventListener("click", async () => {
+    if (wantConnected) {
+      wantConnected = false;
+      if (device.gatt.connected) device.gatt.disconnect(); else closed();
+      return;
+    }
+    if (!navigator.bluetooth) {
+      say("이 화면에서는 블루투스를 쓸 수 없습니다. 안드로이드나 PC의 크롬에서 https 주소로 열어 주세요.");
+      return;
+    }
+    connectBtn.disabled = true;
+    try {
+      const picked = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [NUS] }, { name: "IR-Remote" }],
+        optionalServices: [NUS],
+      });
+      if (picked !== device) picked.addEventListener("gattserverdisconnected", lost);
+      device = picked;
+      say("연결하는 중입니다.");
+      wantConnected = true;
+      await open();
+    } catch (e) {
+      wantConnected = false;
+      if (device?.gatt.connected) device.gatt.disconnect();
+      closed();
+      say(e.name === "NotFoundError" ? "기기를 고르지 않았습니다." : "연결하지 못했습니다: " + e.message);
+    } finally {
+      connectBtn.disabled = false;
+    }
+  });
+
+  // ---------- 버튼 ----------
+  let holdTimer = 0, heldBtn = null;
+  function stopHold() {
+    clearInterval(holdTimer);
+    heldBtn?.classList.remove("held");
+    heldBtn = null;
+  }
+  function press(name) {
+    navigator.vibrate?.(15);
+    return send(name);
+  }
+
+  document.addEventListener("pointerdown", (e) => {
+    const b = e.target.closest("[data-send]");
+    if (!b || !HOLD.has(b.dataset.send) || e.button !== 0) return;
+    stopHold();
+    press(b.dataset.send);
+    if (!rx) return;
+    heldBtn = b;
+    b.classList.add("held");
+    holdTimer = setInterval(() => send(b.dataset.send), LAYOUT[target].holdMs);
+  });
+  for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, stopHold);
+  document.addEventListener("visibilitychange", stopHold);
+  document.addEventListener("contextmenu", (e) => { if (e.target.closest("[data-send]")) e.preventDefault(); });
+
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-target]");
+    if (t) {
+      stopHold();
+      target = t.dataset.target;
+      try { localStorage.setItem("target", target); } catch {}
+      draw();
+      if (rx) send(target);
+      return;
+    }
+    const b = e.target.closest("[data-send]");
+    // 반복 버튼은 pointerdown에서 이미 보냈다. 키보드로 누른 경우(detail 0)만 여기서 보낸다.
+    if (b && (!HOLD.has(b.dataset.send) || e.detail === 0)) press(b.dataset.send);
+  });
+
+  draw();
+}
+</script>
+</body>
+</html>
