@@ -57,6 +57,10 @@ main.off #keys, main.off .tools { opacity: .4; }
 .pad .ok { background: var(--shell); border-color: var(--shell); color: #1b242b; font-size: 17px; font-weight: 700; }
 .pad .ok:active { background: #b9b2a4; }
 .note { margin: -8px 0 0; color: var(--soft); font-size: 14px; }
+.wide { width: 100%; }
+.guide { padding: 14px 16px; border: 1px solid var(--shell); border-radius: 14px; }
+.guide[hidden] { display: none; }
+.guide ol { margin: 6px 0 0; padding-left: 20px; display: grid; gap: 6px; font-size: 15px; }
 .tools button { font-size: 14px; color: var(--soft); background: transparent; width: 100%; }
 </style>
 </head>
@@ -91,6 +95,7 @@ main.off #keys, main.off .tools { opacity: .4; }
       note: "끌 때는 확인 화면이 뜨면 전원을 한 번 더 누르세요.",
       top: [["power", "전원"], ["input", "입력 찾기"], ["mute", "화면 가리기"]],
       nav: [["back", "뒤로"], ["home", "홈"], ["menu", "메뉴"]],
+      keystone: true,
       rows: [
         [["vol+", "음량 +"], ["zoom+", "확대"], ["page+", "이전 쪽"]],
         [["vol-", "음량 −"], ["zoom-", "축소"], ["page-", "다음 쪽"]],
@@ -131,6 +136,29 @@ main.off #keys, main.off .tools { opacity: .4; }
   try { if (localStorage.getItem("target") in LAYOUT) target = localStorage.getItem("target"); } catch {}
   let device = null, rx = null, wantConnected = false, queue = Promise.resolve();
 
+  // ---------- 키스톤 (EB-U04) ----------
+  // 엡손 리모컨에는 키스톤 신호가 따로 없다. 홈 화면 오른쪽 위의 Keystone 칸으로 들어가
+  // 방향 버튼으로 맞춘다. 커서가 어디서 시작하는지 몰라서 확인은 사람이 보고 누른다.
+  const HOME_DRAW_MS = 1500;
+  const guideEl = document.createElement("div");
+  guideEl.className = "guide";
+  guideEl.hidden = true;
+  guideEl.innerHTML = `<strong>키스톤 맞추기</strong><ol>
+    <li>빔 화면의 오른쪽 위 Keystone 칸(사다리꼴 그림)으로 옮기고 확인을 누르세요. 홈 화면이 안 보이면 키스톤 조정을 한 번 더 누르세요.</li>
+    <li>▲▼는 세로, ◀▶는 가로를 맞춥니다. 누르고 있으면 계속 움직입니다.</li>
+    <li>다 맞추면 뒤로를 누르세요.</li></ol>`;
+  async function openKeystone(btn) {
+    const ch = rx;
+    press("home");  // 연결 전이면 안내만 나온다
+    if (!ch) return;
+    guideEl.hidden = false;
+    guideEl.scrollIntoView({ block: "start" });  // 안내와 방향 버튼이 한 화면에 보이게
+    btn.disabled = true;
+    await new Promise((r) => setTimeout(r, HOME_DRAW_MS));
+    btn.disabled = false;
+    if (rx === ch && !guideEl.hidden) await send("right");  // 왼쪽 입력 목록 -> 오른쪽 칸
+  }
+
   // ---------- 화면 ----------
   function key([name, label, aria], cls = "") {
     const b = document.createElement("button");
@@ -156,7 +184,17 @@ main.off #keys, main.off .tools { opacity: .4; }
       p.textContent = t.note;
       parts.push(p);
     }
+    guideEl.hidden = true;
+    if (t.keystone) parts.push(guideEl);
     parts.push(group("pad", PAD.map((k) => key(k, k[0]))), group("row", t.nav.map((k) => key(k))));
+    if (t.keystone) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "wide";
+      b.id = "keystone";
+      b.textContent = "키스톤 조정";
+      parts.push(b);
+    }
     const grid = group("row", []);
     for (const row of t.rows) {
       const keys = row.map((k) => key(k));
@@ -213,6 +251,7 @@ main.off #keys, main.off .tools { opacity: .4; }
   function closed() {
     rx = null;
     stopHold();
+    guideEl.hidden = true;
     link("off");
     connectBtn.textContent = "연결";
     connectBtn.classList.remove("on");
@@ -297,7 +336,10 @@ main.off #keys, main.off .tools { opacity: .4; }
       if (rx) send(target);
       return;
     }
+    const ks = e.target.closest("#keystone");
+    if (ks) { openKeystone(ks); return; }
     const b = e.target.closest("[data-send]");
+    if (b?.dataset.send === "back") guideEl.hidden = true;
     // 반복 버튼은 pointerdown에서 이미 보냈다. 키보드로 누른 경우(detail 0)만 여기서 보낸다.
     if (b && (!HOLD.has(b.dataset.send) || e.detail === 0)) press(b.dataset.send);
   });
